@@ -14,9 +14,28 @@ types.setTypeParser(types.builtins.INT8, (value: string) => Number(value));
  *
  * `DATABASE_URL` is read lazily at module load. In tests and in production the
  * variable is set before the app is built, so there is no race here.
+ *
+ * Pool sizing and timeouts are explicit so failure modes are bounded:
+ *  - `max`: cap concurrent connections so a burst can't exhaust Postgres.
+ *  - `connectionTimeoutMillis`: fail fast if the pool can't hand out a client
+ *    (e.g. DB down / all connections busy) instead of hanging the request.
+ *  - `idleTimeoutMillis`: release idle connections back to the OS.
  */
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  max: 10,
+  connectionTimeoutMillis: 5_000,
+  idleTimeoutMillis: 30_000,
+  // Per-connection safety timeouts applied by Postgres at connection startup
+  // (no client-side race — these are sent in the startup `options` packet and
+  // persist for the connection's whole pooled life):
+  //  - statement_timeout (10s): no single statement runs unbounded.
+  //  - lock_timeout (5s): a refund waiting on the per-charge `FOR UPDATE` row
+  //    lock gives up after 5s with a clean `lock_not_available` error (mapped to
+  //    a 503 upstream) instead of blocking forever behind a stuck holder. We keep
+  //    plain `FOR UPDATE` (not `NOWAIT`) on purpose: queuing on the lock is the
+  //    desired serialization; the timeout is only a safety net for a stuck txn.
+  options: '-c statement_timeout=10000 -c lock_timeout=5000',
 });
 
 /**

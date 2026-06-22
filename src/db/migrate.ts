@@ -5,8 +5,9 @@ import { pool } from './pool';
 /**
  * Apply db/schema.sql to the configured database, then exit.
  *
- * The schema is idempotent (every statement is `CREATE TABLE IF NOT EXISTS` /
- * `CREATE INDEX IF NOT EXISTS`), so re-running migrate is safe.
+ * The schema is idempotent and re-running migrate is safe: tables/indexes use
+ * `IF NOT EXISTS`, the over-refund function uses `CREATE OR REPLACE FUNCTION`,
+ * and its trigger is reinstalled with `DROP TRIGGER IF EXISTS` + `CREATE TRIGGER`.
  */
 async function main(): Promise<void> {
   // Resolve schema.sql relative to this file so the script works regardless of cwd.

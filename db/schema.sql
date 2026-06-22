@@ -38,3 +38,47 @@ CREATE TABLE IF NOT EXISTS processed_webhooks (
     event_id     TEXT PRIMARY KEY,
     processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ---------------------------------------------------------------------------
+-- Over-refund backstop (defense in depth).
+--
+-- The application already serializes refunds per charge with `SELECT ... FOR
+-- UPDATE` and refuses any write that would push a charge's active refund total
+-- past its amount. This trigger makes that invariant *structural*: no writer —
+-- the API, a webhook, a migration, a careless psql session — can leave the table
+-- in an over-refunded state, because the database itself rejects the commit.
+--
+-- After every INSERT/UPDATE of a refund row we recompute the active total
+-- (succeeded + pending) for the affected charge and RAISE EXCEPTION if it
+-- exceeds the charge amount. We raise SQLSTATE 'OR001' so callers can recognize
+-- *this specific* violation (vs. an unrelated check_violation) and map it to the
+-- clean 422 / webhook-skip path instead of a generic 500.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION enforce_no_over_refund() RETURNS trigger AS $$
+DECLARE
+    charge_amount BIGINT;
+    active_total  BIGINT;
+BEGIN
+    SELECT amount_minor INTO charge_amount FROM charges WHERE id = NEW.charge_id;
+
+    SELECT COALESCE(SUM(amount_minor), 0) INTO active_total
+    FROM refunds
+    WHERE charge_id = NEW.charge_id AND status IN ('succeeded', 'pending');
+
+    IF active_total > charge_amount THEN
+        RAISE EXCEPTION
+            'over-refund: active total % exceeds charge amount % for charge %',
+            active_total, charge_amount, NEW.charge_id
+            USING ERRCODE = 'OR001';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Idempotent (re)install so migrate.ts re-applies cleanly.
+DROP TRIGGER IF EXISTS trg_no_over_refund ON refunds;
+CREATE TRIGGER trg_no_over_refund
+    AFTER INSERT OR UPDATE ON refunds
+    FOR EACH ROW
+    EXECUTE FUNCTION enforce_no_over_refund();

@@ -12,3 +12,18 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # Inside the compose network the app reaches Postgres on the service name
+      # `db` and its internal port 5432 (the 5433 host mapping is only for local
+      # Node dev/tests running outside the compose network).
+      DATABASE_URL: postgres://refunds:refunds@db:5432/refunds
+      WEBHOOK_SIGNING_SECRET: whsec_test
+      PORT: 3000
+    ports:
+      - "3000:3000"

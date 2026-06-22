@@ -1,7 +1,8 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
-import { AppError } from './lib/errors';
+import { AppError, LOCK_TIMEOUT_SQLSTATE, pgErrorCode, serviceUnavailable } from './lib/errors';
 import { registerChargeRoutes } from './routes/charges';
+import { registerHealthRoutes } from './routes/health';
 import { registerStripeWebhook } from './webhooks/stripe';
 
 // Make `req.rawBody` part of the Fastify request type. The content-type parser
@@ -17,7 +18,16 @@ declare module 'fastify' {
  * tests) decide how to run it. Tests use app.inject() against this directly.
  */
 export function buildApp(): FastifyInstance {
-  const app = Fastify({ logger: false });
+  // Structured pino logging is on by default, but silenced under tests so the
+  // suite output stays clean. Set explicitly per-environment rather than relying
+  // on a global so behavior is obvious at the call site. `LOG_LEVEL` lets a
+  // caller (e.g. the load test) turn the firehose down to 'silent' without
+  // touching the test detection.
+  const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST !== undefined;
+  const logLevel = process.env.LOG_LEVEL;
+  const app = Fastify({
+    logger: isTest ? false : logLevel ? { level: logLevel } : true,
+  });
 
   // Custom JSON parser: keep the raw bytes around AND hand the route a parsed
   // object. parseAs:'buffer' gives us the unmodified body, which is mandatory for
@@ -46,8 +56,8 @@ export function buildApp(): FastifyInstance {
   );
 
   // Centralized error mapping: AppError -> its status; ZodError -> 400;
-  // everything else -> 500. The response shape is stable for clients.
-  app.setErrorHandler((err, _req, reply) => {
+  // lock_timeout -> 503; everything else -> 500. The response shape is stable.
+  app.setErrorHandler((err, req, reply) => {
     if (err instanceof AppError) {
       return reply.code(err.status).send({
         error: { code: err.code, message: err.message, details: err.details },
@@ -58,6 +68,14 @@ export function buildApp(): FastifyInstance {
       return reply.code(400).send({
         error: { code: 'validation_error', message: 'validation failed', details: err.flatten() },
       });
+    }
+
+    // A stuck per-charge lock that outlived `lock_timeout` surfaces as Postgres
+    // `lock_not_available`. That's transient and retryable, so map it to a clean
+    // 503 instead of a 500 (and instead of hanging the request forever).
+    if (pgErrorCode(err) === LOCK_TIMEOUT_SQLSTATE) {
+      const e = serviceUnavailable('refund is busy, please retry');
+      return reply.code(e.status).send({ error: { code: e.code, message: e.message } });
     }
 
     // Fastify attaches statusCode for things like body-parse failures.
@@ -72,7 +90,9 @@ export function buildApp(): FastifyInstance {
       });
     }
 
-    app.log.error(err);
+    // Unexpected failure: log with the request logger (carries the request id) so
+    // the 500 can be correlated to a specific request in the structured logs.
+    req.log.error({ err }, 'unhandled error');
     return reply.code(500).send({
       error: { code: 'internal_error', message: 'internal server error' },
     });
@@ -80,6 +100,7 @@ export function buildApp(): FastifyInstance {
 
   // Register routes as Fastify plugins so readiness (`app.ready()` / the first
   // `inject`) properly awaits them before any request is served.
+  app.register(registerHealthRoutes);
   app.register(registerChargeRoutes);
   app.register(registerStripeWebhook);
 

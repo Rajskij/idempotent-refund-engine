@@ -55,3 +55,27 @@ export function badSignature(message = 'invalid signature'): AppError {
 export function validation(message = 'validation failed', details?: unknown): AppError {
   return new AppError(400, 'validation_error', message, details);
 }
+
+/** A lock could not be acquired in time (lock_timeout fired). Retryable. */
+export function serviceUnavailable(message = 'service temporarily unavailable'): AppError {
+  return new AppError(503, 'service_unavailable', message);
+}
+
+/**
+ * SQLSTATE raised by the `enforce_no_over_refund` trigger in db/schema.sql.
+ * Lets domain code recognize the DB-level backstop firing and map it to the
+ * clean over-refund (422) / webhook-skip path instead of a generic 500.
+ */
+export const OVER_REFUND_SQLSTATE = 'OR001';
+
+/** Postgres `lock_not_available` SQLSTATE (raised when lock_timeout fires). */
+export const LOCK_TIMEOUT_SQLSTATE = '55P03';
+
+/** Narrow an unknown thrown value to a pg error carrying a `code` (SQLSTATE). */
+export function pgErrorCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+  }
+  return undefined;
+}

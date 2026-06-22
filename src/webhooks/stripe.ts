@@ -63,7 +63,17 @@ export async function registerStripeWebhook(app: FastifyInstance): Promise<void>
     if (event.type === 'refund.updated') {
       const data = refundUpdatedDataSchema.safeParse(event.data);
       if (data.success) {
-        await updateRefundStatus(data.data.id, data.data.status);
+        const result = await updateRefundStatus(data.data.id, data.data.status);
+        if (result.outcome === 'skipped_over_refund') {
+          // The transition (e.g. a failed->succeeded reactivation) would push the
+          // charge's active total over its amount. We REFUSE to apply it but still
+          // treat the event as processed: the event id is consumed, we ack 200,
+          // and the impossible state is never committed. Log so it's visible.
+          req.log.warn(
+            { refundId: data.data.id, eventId: event.id, targetStatus: data.data.status },
+            'refund.updated would over-refund the charge; transition refused (not applied)',
+          );
+        }
       }
       // If the data is malformed we still ack — the event id is consumed and the
       // provider should not keep retrying a structurally broken event.
